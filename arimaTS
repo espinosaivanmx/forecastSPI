@@ -1,0 +1,83 @@
+!pip install statsforecast
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from statsforecast import StatsForecast
+from statsforecast.models import AutoARIMA
+
+# funciones
+def mae(y, yhat): return mean_absolute_error(y, yhat)
+def mse(y, yhat): return mean_squared_error(y, yhat)
+def rmse(y, yhat): return np.sqrt(mse(y, yhat))
+def mape(y, yhat): return np.mean(np.abs((y - yhat) / y)) * 100
+def smape(y, yhat): return 100*np.mean(2*np.abs(y - yhat) / (np.abs(y) + np.abs(yhat) + 1e-8))
+
+# data
+url = "https://raw.githubusercontent.com/espinosaivanmx/sequiaData/refs/heads/main/TS%20I.csv"
+df = pd.read_csv(url)
+
+def decimal_to_datetime(decimal_year):
+    year = int(decimal_year)
+    remainder = decimal_year - year
+    month = int(round(remainder * 12 + 1))
+    if month > 12:
+        year += 1
+        month -= 12
+    return pd.Timestamp(year=year, month=month, day=1)
+
+df['Date'] = df['Date'].apply(decimal_to_datetime)
+df = df.set_index('Date').asfreq('MS')
+y = df['SPI']
+
+# temporal split
+train = y[:'2005-12']
+val   = y['2006-01':'2012-12']
+test  = y['2013-01':'2020-12']
+
+print("Tamaños:", len(train), len(val), len(test))
+
+# Entrenamiento
+train_df = pd.DataFrame({
+    "unique_id": "zac",
+    "ds": train.index,
+    "y": train.values
+})
+
+sf = StatsForecast(models=[AutoARIMA(season_length=12)], freq="MS")
+sf.fit(train_df)
+
+# forecast
+n_periods = len(test)
+forecast_df = sf.forecast(df=train_df, h=n_periods)
+forecast = forecast_df.loc[forecast_df["unique_id"] == "zac", "AutoARIMA"].values
+forecast_series = pd.Series(forecast, index=test.index)
+
+# métricas
+results = {
+    "MAE": mae(test, forecast_series),
+    "MSE": mse(test, forecast_series),
+    "RMSE": rmse(test, forecast_series),
+    "MAPE": mape(test, forecast_series),
+    "sMAPE": smape(test, forecast_series),
+    "R2": r2_score(test, forecast_series)
+}
+
+print("Métricas ARIMA (Nixtla) en Test:")
+for k, v in results.items():
+    print(f"{k}: {v:.4f}")
+
+# Visualización
+plt.figure(figsize=(14,5))
+plt.plot(train.index, train, label="Train", color="black")
+plt.plot(val.index, val, label="Validation", color="blue")
+plt.plot(test.index, test, label="Test", color="green")
+plt.plot(forecast_series.index, forecast_series, label="Forecast (ARIMA Nixtla)", color="red")
+plt.axhline(0, color="gray", linestyle="--", linewidth=1)
+plt.title("Pronóstico de SPI con ARIMA (Nixtla)")
+plt.xlabel("Fecha")
+plt.ylabel("SPI")
+plt.legend()
+plt.show()
