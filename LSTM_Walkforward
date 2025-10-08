@@ -1,0 +1,194 @@
+# ========================
+# 1. Instalación de librerías
+# ========================
+!pip install --upgrade numpy pandas scikit-learn matplotlib tensorflow
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense
+from tensorflow.keras.callbacks import EarlyStopping # Although early stopping might not be ideal for very short training in walk-forward, let's keep it as an option
+
+# ========================
+# 2. Funciones de métricas
+# ========================
+def mae(y, yhat): return mean_absolute_error(y, yhat)
+def mse(y, yhat): return mean_squared_error(y, yhat)
+def rmse(y, yhat): return np.sqrt(mse(y, yhat))
+
+# Add MAPE function
+def mape(y, yhat):
+    y_abs = np.abs(y)
+    # Add a small epsilon to the denominator to prevent division by zero
+    ratio = np.abs(y - yhat) / np.where(y_abs != 0, y_abs, 1e-8)
+    return np.mean(ratio) * 100
+
+# Add sMAPE function
+def smape(y, yhat):
+    # Avoid division by zero with a small epsilon
+    denominator = np.abs(y) + np.abs(yhat) + 1e-8
+    return 100 * np.mean(2 * np.abs(y - yhat) / denominator)
+
+
+# ========================
+# 3. Cargar datos desde GitHub
+# ========================
+url = "https://raw.githubusercontent.com/espinosaivanmx/sequiaData/main/TS%20I.csv"
+df = pd.read_csv(url)
+
+# Convertir columna "Date" (decimal year) a datetime mensual
+def decimal_to_datetime(decimal_year):
+    year = int(decimal_year)
+    remainder = decimal_year - year
+    month = int(round(remainder * 12 + 1))
+    if month > 12:
+        year += 1
+        month -= 12
+    return pd.Timestamp(year=year, month=month, day=1)
+
+df['Date'] = df['Date'].apply(decimal_to_datetime)
+df = df.set_index('Date').asfreq('MS')
+
+# Serie SPI
+y = df['SPI'].values.reshape(-1, 1)
+
+print("Datos cargados:", df.head())
+
+
+# ========================
+# 4. Preparación para Walk-forward
+# ========================
+# Split data: train and test (test set will be predicted point by point)
+# Let's use 80% for initial training as a starting point, rest for testing in walk-forward
+train_size = int(len(y) * 0.8)
+train_data, test_data = y[0:train_size], y[train_size:]
+
+# Scale data - fit only on training data
+scaler = MinMaxScaler(feature_range=(0, 1))
+scaler.fit(train_data) # Fit scaler only on initial training data
+
+# Prepare initial training history (as a list of scalar values)
+history = [x[0] for x in train_data] # Populate history with scalar values
+
+predictions = list()
+look_back = 12 # 12 months window
+epochs_per_step = 30 # Number of epochs to train for each walk-forward step
+batch_size_per_step = 16 # Batch size for training in each step
+
+
+print(f"\nStarting walk-forward validation with LSTM (look_back={look_back}, epochs={epochs_per_step}, batch_size={batch_size_per_step})...")
+
+# ========================
+# 5. Walk-forward prediction loop
+# ========================
+for t in range(len(test_data)):
+    # Convert history to numpy array and reshape for scaling
+    history_np = np.array(history).reshape(-1, 1)
+    history_scaled = scaler.transform(history_np)
+
+    # Create supervised dataset from history (scaled)
+    X_history, y_history = create_dataset(history_scaled, look_back)
+
+    if len(X_history) == 0:
+        print(f"Skipping step {t+1}: Not enough history data ({len(history)} points) for look_back of {look_back}.")
+        predictions.append(np.nan) # Append NaN if not enough data
+        history.append(test_data[t][0]) # Add actual value (scalar) to history
+        continue
+
+    # Reshape input for LSTM [samples, time_steps, features]
+    X_history = X_history.reshape((X_history.shape[0], look_back, 1))
+
+    # Define and compile LSTM model for this step
+    # Re-initializing the model in each step for simplicity in this example.
+    # For better performance, you might want to update the model instead of re-creating.
+    model = Sequential([
+        LSTM(30, activation='tanh', input_shape=(look_back, 1)), # 30 neurons as requested
+        Dense(1)
+    ])
+    model.compile(optimizer='adam', loss='mse')
+
+    # Train the model on the current history
+    # Using verbose=0 to avoid printing training progress for each step
+    model.fit(X_history, y_history, epochs=epochs_per_step, batch_size=batch_size_per_step, verbose=0)
+
+    # Make prediction for the next step (the current test data point)
+    # The last 'look_back' points from history are used for prediction
+    # Need to reshape the last 'look_back' scalar values into a (1, look_back, 1) array for prediction
+    input_for_prediction = np.array(history_scaled[-look_back:]).reshape(1, look_back, 1)
+    yhat_scaled = model.predict(input_for_prediction, verbose=0)
+
+    # Inverse transform the prediction
+    yhat = scaler.inverse_transform(yhat_scaled)[0][0]
+    predictions.append(yhat)
+
+    # Add the actual observed value (scalar) to the history for the next iteration
+    obs = test_data[t][0]
+    history.append(obs)
+
+    if (t + 1) % 10 == 0: # Print progress every 10 steps
+         print(f"Completed step {t+1}/{len(test_data)}. Predicted: {yhat:.4f}, Actual={obs:.4f}")
+
+
+print("\nWalk-forward prediction complete.")
+
+# Convert predictions to Series with the test data index for easy evaluation
+predictions_series = pd.Series(predictions, index=df.index[train_size:train_size+len(test_data)])
+
+# Drop any NaN predictions (if any steps were skipped due to insufficient history)
+# Use .values to get the numpy array for valid_test_data before reshaping check
+valid_test_data = test_data[~np.isnan(predictions_series).values].flatten() # Flatten valid test data
+valid_predictions = predictions_series.dropna().values # Get numpy array of valid predictions
+
+
+# ========================
+# 6. Calcular métricas
+# ========================
+print("\nCalculating metrics (Walk-forward LSTM)...")
+if len(valid_test_data) > 0:
+    # Pass numpy arrays to the metric functions
+    mae_val = mae(valid_test_data, valid_predictions)
+    mse_val = mse(valid_test_data, valid_predictions)
+    rmse_val = rmse(valid_test_data, valid_predictions)
+    r2_val = r2_score(valid_test_data, valid_predictions)
+    mape_val = mape(valid_test_data, valid_predictions) # Pass numpy arrays
+    smape_val = smape(valid_test_data, valid_predictions) # Pass numpy arrays
+
+
+    print("\nMétricas LSTM (Walk-forward):")
+    print(f"MAE: {mae_val:.4f}")
+    print(f"MSE: {mse_val:.4f}")
+    print(f"RMSE: {rmse_val:.4f}")
+    print(f"R²: {r2_val:.4f}")
+    print(f"MAPE: {mape_val:.4f}")
+    print(f"sMAPE: {smape_val:.4f}")
+else:
+     print("\nNo valid predictions were made to calculate metrics.")
+
+
+# ========================
+# 7. Visualización
+# ========================
+print("\nGenerating visualization...")
+plt.figure(figsize=(14,6))
+# Plot original training data
+plt.plot(df.index[:train_size], train_data, label="Entrenamiento", color="black", alpha=0.8)
+# Plot actual test data
+plt.plot(df.index[train_size:train_size+len(test_data)], test_data, label="Prueba (real)", color="green", alpha=0.8, linewidth=2)
+# Plot walk-forward predictions - Use the predictions_series for plotting as it has the correct index
+plt.plot(predictions_series.index, predictions_series.dropna(), label="Predicción LSTM (Walk-forward)", color="orange", linestyle="--", linewidth=2)
+
+
+plt.axhline(0, color="gray", linestyle="--", linewidth=0.8)
+plt.title("Walk-forward Forecast con LSTM - SPI Zacatecas", fontsize=16)
+plt.xlabel("Fecha", fontsize=12)
+plt.ylabel("SPI", fontsize=12)
+plt.legend()
+plt.grid(True, linestyle='--', alpha=0.6)
+plt.tight_layout()
+plt.show()
+
+print("\nWalk-forward LSTM analysis completed.")
