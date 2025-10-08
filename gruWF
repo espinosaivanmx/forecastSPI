@@ -1,0 +1,138 @@
+# ============================================
+# 1. Librerías necesarias
+# ============================================
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import GRU, Dense
+
+# ============================================
+# 2. Funciones auxiliares
+# ============================================
+def create_sequences(data, seq_length):
+    X, y = [], []
+    for i in range(len(data) - seq_length):
+        X.append(data[i:i+seq_length])
+        y.append(data[i+seq_length])
+    return np.array(X), np.array(y)
+
+def mae(y, yhat): return mean_absolute_error(y, yhat)
+def mse(y, yhat): return mean_squared_error(y, yhat)
+def rmse(y, yhat): return np.sqrt(mse(y, yhat))
+def mape(y, yhat): return np.mean(np.abs((y - yhat) / (y + 1e-8))) * 100
+def smape(y, yhat): return 100 * np.mean(2 * np.abs(y - yhat) / (np.abs(y) + np.abs(yhat) + 1e-8))
+
+# ============================================
+# 3. Cargar datos desde GitHub
+# ============================================
+url = "https://raw.githubusercontent.com/espinosaivanmx/sequiaData/main/TS%20I.csv"
+df = pd.read_csv(url)
+
+# Conversión decimal year -> datetime mensual
+def decimal_to_datetime(decimal_year):
+    year = int(decimal_year)
+    remainder = decimal_year - year
+    month = int(round(remainder * 12 + 1))
+    if month > 12:
+        year += 1
+        month -= 12
+    return pd.Timestamp(year=year, month=month, day=1)
+
+df['Date'] = df['Date'].apply(decimal_to_datetime)
+df = df.set_index('Date').asfreq('MS')
+
+# Serie SPI
+y = df['SPI'].values.reshape(-1, 1)
+
+# Escalar
+scaler = MinMaxScaler(feature_range=(0, 1))
+y_scaled = scaler.fit_transform(y)
+
+# ============================================
+# 4. Configuración Walk-Forward
+# ============================================
+train_size = int(len(y_scaled) * 0.7)   # 70% entrenamiento
+test_size = len(y_scaled) - train_size
+train, test = y_scaled[:train_size], y_scaled[train_size:]
+
+seq_length = 12  # Usar 12 meses (1 año) como ventana
+
+predictions = []
+true_values = []
+
+history = list(train.flatten())
+
+# ============================================
+# 5. Walk-forward
+# ============================================
+for i in range(len(test) - seq_length):
+    # Crear dataset dinámico
+    hist_array = np.array(history).reshape(-1, 1)
+    X_train, y_train = create_sequences(hist_array, seq_length)
+
+    # Redimensionar
+    X_train = X_train.reshape((X_train.shape[0], X_train.shape[1], 1))
+
+    # Construir modelo GRU
+    model = Sequential([
+        GRU(50, activation='tanh', input_shape=(seq_length, 1)),
+        Dense(1)
+    ])
+    model.compile(optimizer='adam', loss='mse')
+
+    # Entrenar con early stopping
+    model.fit(X_train, y_train, epochs=20, batch_size=16, verbose=0)
+
+    # Preparar entrada para predecir
+    X_input = np.array(history[-seq_length:]).reshape((1, seq_length, 1))
+    yhat = model.predict(X_input, verbose=0)
+
+    predictions.append(yhat[0][0])
+    true_values.append(test[i+seq_length][0])
+
+    # Añadir valor real al historial
+    history.append(test[i+seq_length][0])
+
+# ============================================
+# 6. Invertir escalado
+# ============================================
+predictions = scaler.inverse_transform(np.array(predictions).reshape(-1, 1)).flatten()
+true_values = scaler.inverse_transform(np.array(true_values).reshape(-1, 1)).flatten()
+
+# ============================================
+# 7. Métricas
+# ============================================
+results = {
+    "MAE": mae(true_values, predictions),
+    "MSE": mse(true_values, predictions),
+    "RMSE": rmse(true_values, predictions),
+    "R2": r2_score(true_values, predictions),
+    "MAPE": mape(true_values, predictions),
+    "sMAPE": smape(true_values, predictions)
+}
+
+print("\nMétricas GRU (Walk-forward):")
+for k, v in results.items():
+    print(f"{k}: {v:.4f}")
+
+# ============================================
+# 8. Gráfica
+# ============================================
+train_index = df.index[:train_size]
+test_index = df.index[train_size+seq_length:]
+
+plt.figure(figsize=(14,6))
+plt.plot(train_index, scaler.inverse_transform(train).flatten(), color="black", label="Entrenamiento")
+plt.plot(test_index, true_values, color="green", label="Prueba (real)")
+plt.plot(test_index, predictions, color="orange", linestyle="--", label="Predicción GRU (Walk-forward)")
+plt.axhline(0, color="gray", linestyle="--", linewidth=1)
+plt.title("Walk-forward Forecast con GRU - SPI Zacatecas")
+plt.xlabel("Fecha")
+plt.ylabel("SPI")
+plt.legend()
+plt.grid(True, linestyle="--", alpha=0.6)
+plt.show()
