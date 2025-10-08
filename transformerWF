@@ -1,0 +1,229 @@
+# ========================
+# Transformer - Walk-Forward (Colab)
+# ========================
+# 0) Si estás en Colab, instala torch (si ya está instalado, no hace daño)
+!pip install --quiet torch torchvision torchaudio
+
+# ========================
+# 1) Librerías
+# ========================
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.preprocessing import StandardScaler
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+import random
+import os
+
+# reproducibilidad (hasta donde PyTorch lo permita)
+seed = 42
+random.seed(seed)
+np.random.seed(seed)
+torch.manual_seed(seed)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(seed)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Device:", device)
+
+# ========================
+# 2) Métricas auxiliares
+# ========================
+def mae(y, yhat): return mean_absolute_error(y, yhat)
+def mse(y, yhat): return mean_squared_error(y, yhat)
+def rmse(y, yhat): return np.sqrt(mse(y, yhat))
+def mape(y, yhat):
+    # Evitar división por cero: usar np.where
+    y = np.array(y)
+    yhat = np.array(yhat)
+    denom = np.where(np.abs(y) < 1e-8, 1e-8, np.abs(y))
+    return np.mean(np.abs((y - yhat) / denom)) * 100
+def smape(y, yhat):
+    y = np.array(y)
+    yhat = np.array(yhat)
+    denom = (np.abs(y) + np.abs(yhat) + 1e-8)
+    return 100 * np.mean(2 * np.abs(y - yhat) / denom)
+
+# ========================
+# 3) Cargar datos desde GitHub y preparar series
+# ========================
+url = "https://raw.githubusercontent.com/espinosaivanmx/sequiaData/main/TS%20I.csv"
+df = pd.read_csv(url)
+
+def decimal_to_datetime(decimal_year):
+    year = int(decimal_year)
+    rem = decimal_year - year
+    month = int(round(rem * 12 + 1))
+    if month > 12:
+        year += 1
+        month -= 12
+    return pd.Timestamp(year=year, month=month, day=1)
+
+df['Date'] = df['Date'].apply(decimal_to_datetime)
+df = df.set_index('Date').asfreq('MS')
+series = df['SPI'].astype(np.float32).values  # numpy array float32
+
+# ========================
+# 4) Normalizar (estandarizar) la serie para entrenamiento Transformer
+# ========================
+scaler = StandardScaler()
+series_scaled = scaler.fit_transform(series.reshape(-1,1)).flatten()
+
+# ========================
+# 5) Parámetros walk-forward
+# ========================
+seq_len = 12            # ventana de entrada
+train_frac = 0.8        # 80% train inicial
+train_size = int(len(series_scaled) * train_frac)
+train_data = series_scaled[:train_size]
+test_data = series_scaled[train_size:]   # a predecir paso a paso
+
+# hyperparams del modelo / entrenamiento
+d_model = 64
+nhead = 4
+num_layers = 2
+dropout = 0.1
+batch_size = 32
+epochs_per_step = 6      # <--- puedes aumentar si tienes tiempo
+lr = 1e-3
+
+print(f"Total length: {len(series_scaled)}, train_size: {train_size}, test_size: {len(test_data)}")
+
+# ========================
+# 6) Dataset helper
+# ========================
+class SeqDataset(Dataset):
+    def __init__(self, arr, seq_len):
+        self.x = []
+        self.y = []
+        for i in range(len(arr) - seq_len):
+            self.x.append(arr[i:i+seq_len])
+            self.y.append(arr[i+seq_len])
+        self.x = np.array(self.x, dtype=np.float32)
+        self.y = np.array(self.y, dtype=np.float32)
+    def __len__(self):
+        return len(self.x)
+    def __getitem__(self, idx):
+        return torch.from_numpy(self.x[idx]), torch.from_numpy(np.array(self.y[idx]))
+
+# ========================
+# 7) Modelo Transformer sencillo
+# ========================
+class SimpleTransformer(nn.Module):
+    def __init__(self, seq_len, d_model=64, nhead=4, num_layers=2, dropout=0.1):
+        super().__init__()
+        self.input_proj = nn.Linear(1, d_model)
+        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead, dropout=dropout, dim_feedforward=128, activation='relu')
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        self.fc = nn.Linear(d_model, 1)
+        self.seq_len = seq_len
+
+    def forward(self, x):
+        # x: [batch, seq_len]
+        b = x.size(0)
+        x = x.unsqueeze(-1)               # [b, seq_len, 1]
+        x = self.input_proj(x)            # [b, seq_len, d_model]
+        x = x.permute(1,0,2)              # [seq_len, b, d_model] for transformer
+        out = self.transformer(x)         # [seq_len, b, d_model]
+        last = out[-1]                    # [b, d_model]
+        y = self.fc(last).squeeze(-1)     # [b]
+        return y
+
+# ========================
+# 8) Walk-forward loop
+# ========================
+history = list(train_data)   # history scaled
+predictions_scaled = []
+true_scaled = []
+
+# iterate step-by-step over test_data; we need enough history to form seq_len
+for t in range(len(test_data) - seq_len):
+    # prepare dataset from current history
+    current_arr = np.array(history, dtype=np.float32)
+    dataset = SeqDataset(current_arr, seq_len)
+    if len(dataset) < 8:
+        # si muy poco dato, hacemos un split mínimo (evitar errores)
+        batch = max(1, len(dataset))
+    train_loader = DataLoader(dataset, batch_size=min(batch_size, len(dataset)), shuffle=True, drop_last=False)
+
+    # crear modelo nuevo por iteración
+    model = SimpleTransformer(seq_len=seq_len, d_model=d_model, nhead=nhead, num_layers=num_layers, dropout=dropout).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    criterion = nn.MSELoss()
+
+    # entrenar pocas epochs
+    model.train()
+    for epoch in range(epochs_per_step):
+        epoch_losses = []
+        for xb, yb in train_loader:
+            xb = xb.to(device)
+            yb = yb.to(device)
+            optimizer.zero_grad()
+            preds = model(xb)
+            loss = criterion(preds, yb)
+            loss.backward()
+            optimizer.step()
+            epoch_losses.append(loss.item())
+        # (opcional) mostrar progreso muy escaso para no saturar
+        # if (epoch+1) % (epochs_per_step//2 + 1) == 0:
+        #     print(f" step {t+1}/{len(test_data)-seq_len}, epoch {epoch+1}/{epochs_per_step}, loss {np.mean(epoch_losses):.4f}")
+
+    # preparar input: últimos seq_len valores de history
+    x_input = np.array(history[-seq_len:], dtype=np.float32).reshape(1, seq_len)
+    x_tensor = torch.from_numpy(x_input).to(device)
+    model.eval()
+    with torch.no_grad():
+        yhat = model(x_tensor).cpu().numpy().flatten()[0]
+
+    # almacenar predicción y valor real (desde test_data)
+    predictions_scaled.append(float(yhat))
+    true_val = float(test_data[t + seq_len])   # real scaled at this step
+    true_scaled.append(true_val)
+
+    # actualizar history con el real observado (walk-forward)
+    history.append(true_val)
+
+# ========================
+# 9) Invertir escalado
+# ========================
+predictions = scaler.inverse_transform(np.array(predictions_scaled).reshape(-1,1)).flatten()
+trues = scaler.inverse_transform(np.array(true_scaled).reshape(-1,1)).flatten()
+
+# fechas para plotting: corresponden a test portion starting at train_size
+start_idx = train_size + seq_len
+dates = df.index[start_idx : start_idx + len(trues)]
+
+# ========================
+# 10) Métricas finales
+# ========================
+results = {
+    "MAE": mae(trues, predictions),
+    "MSE": mse(trues, predictions),
+    "RMSE": rmse(trues, predictions),
+    "MAPE": mape(trues, predictions),
+    "sMAPE": smape(trues, predictions),
+    "R2": r2_score(trues, predictions)
+}
+
+print("\nMétricas Transformer (Walk-forward):")
+for k,v in results.items():
+    print(f"{k}: {v:.4f}")
+
+# ========================
+# 11) Visualización
+# ========================
+plt.figure(figsize=(14,6))
+plt.plot(df.index[:train_size], series[:train_size], color='black', label='Entrenamiento')
+plt.plot(dates, trues, color='green', label='Prueba (real)')
+plt.plot(dates, predictions, color='orange', linestyle='--', label='Predicción Transformer (Walk-forward)')
+plt.axhline(0, color='gray', linestyle='--', linewidth=1)
+plt.title("Walk-forward Forecast con Transformer - SPI Zacatecas")
+plt.xlabel("Fecha")
+plt.ylabel("SPI")
+plt.legend()
+plt.grid(True, linestyle='--', alpha=0.6)
+plt.tight_layout()
+plt.show()
