@@ -37,7 +37,7 @@ def smape(y, yhat):
 # ========================
 # 3. Cargar datos desde GitHub
 # ========================
-url = "https://raw.githubusercontent.com/espinosaivanmx/sequiaData/main/TS%20I.csv"
+url = "https://raw.githubusercontent.com/espinosaivanmx/sequiaData/refs/heads/main/TS%20II.csv"
 df = pd.read_csv(url)
 
 # Convertir columna "Date" (decimal year) a datetime mensual
