@@ -1,0 +1,100 @@
+# ========================
+# 1. Librerías
+# ========================
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+
+# ========================
+# 2. Funciones de métricas
+# ========================
+def mae(y, yhat): return mean_absolute_error(y, yhat)
+def mse(y, yhat): return mean_squared_error(y, yhat)
+def rmse(y, yhat): return np.sqrt(mse(y, yhat))
+def mape(y, yhat):
+    return np.mean(np.abs((y - yhat) / y.replace(0, np.nan))) * 100
+def smape(y, yhat):
+    return 100 * np.mean(2 * np.abs(y - yhat) / (np.abs(y) + np.abs(yhat) + 1e-8))
+
+# ========================
+# 3. Cargar datos desde GitHub
+# ========================
+url = "https://raw.githubusercontent.com/espinosaivanmx/sequiaData/main/TS%20I.csv"
+df = pd.read_csv(url)
+
+# Conversión de decimal year → datetime mensual
+def decimal_to_datetime(decimal_year):
+    year = int(decimal_year)
+    remainder = decimal_year - year
+    month = int(round(remainder * 12 + 1))
+    if month > 12:
+        year += 1
+        month -= 12
+    return pd.Timestamp(year=year, month=month, day=1)
+
+df['Date'] = df['Date'].apply(decimal_to_datetime)
+df = df.set_index('Date').asfreq('MS')
+y = df['SPI']
+
+print("Datos cargados:", y.head())
+
+# ========================
+# 4. Walk-forward validation
+# ========================
+train_size = int(len(y) * 0.8)   # 80% para entrenamiento inicial
+train, test = y.iloc[:train_size], y.iloc[train_size:]
+
+history = list(train)
+predictions = []
+
+# Ajusta estos parámetros de SARIMA según tu exploración
+order = (1,1,1)
+seasonal_order = (1,1,1,12)
+
+for t in range(len(test)):
+    model = SARIMAX(history,
+                    order=order,
+                    seasonal_order=seasonal_order,
+                    enforce_stationarity=False,
+                    enforce_invertibility=False)
+    model_fit = model.fit(disp=False)
+    yhat = model_fit.forecast()[0]
+    predictions.append(yhat)
+    history.append(test.iloc[t])  # añadir el valor real a la historia
+
+# Convertir predicciones a serie
+pred_series = pd.Series(predictions, index=test.index)
+
+# ========================
+# 5. Métricas
+# ========================
+sarima_results = {
+    "MAE": mae(test, pred_series),
+    "MSE": mse(test, pred_series),
+    "RMSE": rmse(test, pred_series),
+    "MAPE": mape(test, pred_series),
+    "sMAPE": smape(test, pred_series),
+    "R2": r2_score(test, pred_series)
+}
+
+print("\nMétricas ARIMA (Walk-forward):")
+for k, v in sarima_results.items():
+    print(f"{k}: {v:.4f}")
+
+# ========================
+# 6. Visualización
+# ========================
+plt.figure(figsize=(14,6))
+plt.plot(train.index, train, label="Entrenamiento", color="black")
+plt.plot(test.index, test, label="Prueba (real)", color="green")
+plt.plot(pred_series.index, pred_series, label="Predicción (Walk-forward ARIMA)", color="orange", linestyle="--")
+plt.axhline(0, color="gray", linestyle="--", linewidth=1)
+plt.title("Walk-forward Forecast con ARIMA - SPI Zacatecas")
+plt.xlabel("Fecha")
+plt.ylabel("SPI")
+plt.legend()
+plt.grid(True, linestyle='--', alpha=0.6)
+plt.tight_layout()
+plt.show()
